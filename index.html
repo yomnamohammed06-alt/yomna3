@@ -1,0 +1,201 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// ==================== Hardware Pin Setup (Wemos D1 R32) ====================
+// Note: ESP32 Wemos D1 R32 maps standard pins directly to ESP32 GPIOs
+const int MQ_GAS_PIN   = 36;  // Pin 36 (Analog input VP / ADC1_CH0) for MQ Gas/Smoke Sensor
+const int FLAME_PIN    = 18;  // Pin 18 (Digital input) for Flame / Arc Spark Sensor
+const int RELAY_PIN    = 19;  // Pin 19 (Digital output) for Main Power Cutoff Relay
+
+// ==================== WiFi & HiveMQ Config ====================
+const char* ssid          = "manar";      // Replace with your WiFi SSID
+const char* password      = "1122334455";  // Replace with your WiFi Password
+
+const char* mqtt_server   = "broker.hivemq.com";
+const int   mqtt_port     = 1883;
+
+// MQTT Topics
+const char* topic_status  = "home/safety/status";
+const char* topic_command = "home/safety/command";
+
+// Thresholds & Constants
+const int   GAS_THRESHOLD = 1800; // ADC threshold (0-4095) for dangerous gas level
+
+// Global Variables
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+bool relayPowerOn   = true;        // true = Electrical Power ON (Relay Active)
+bool isHazardLocked = false;       // System safety latch flag
+String currentHazard = "NONE";
+
+unsigned long lastMqttReportTime = 0;
+const unsigned long REPORT_INTERVAL = 1000; // Send telemetry every 1 second
+
+void setupWifi();
+void reconnectMQTT();
+void callback(char* topic, byte* payload, unsigned int length);
+void checkSafetySensors();
+void publishStatus();
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println("\n--- ESP32 Wemos D1 R32 IoT Safety System Initializing ---");
+
+  // Pin Modes
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(FLAME_PIN, INPUT_PULLUP); // Active LOW flame sensor module
+  pinMode(MQ_GAS_PIN, INPUT);
+
+  // Initial State: Power ON (Relay CLOSED / Active)
+  // Note: Most 5V relay modules are ACTIVE LOW. 
+  // LOW = Relay ENERGIZED (Electricity ON), HIGH = Relay OPEN (Electricity CUT OFF)
+  digitalWrite(RELAY_PIN, LOW); 
+
+  setupWifi();
+
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnectMQTT();
+  }
+  client.loop();
+
+  // 1. FAST SENSOR CHECK (Runs on every loop iteration - zero delay for immediate cutoff)
+  checkSafetySensors();
+
+  // 2. Periodic MQTT Status Report
+  if (millis() - lastMqttReportTime > REPORT_INTERVAL) {
+    lastMqttReportTime = millis();
+    publishStatus();
+  }
+}
+
+void checkSafetySensors() {
+  // Read Flame sensor (Active LOW on flame/spark detection)
+  int flameValue = digitalRead(FLAME_PIN);
+  bool isFlameDetected = (flameValue == LOW);
+
+  // Read MQ Gas/Smoke analog value (0 - 4095)
+  int gasValue = analogRead(MQ_GAS_PIN);
+  bool isGasExceeded = (gasValue >= GAS_THRESHOLD);
+
+  // CRITICAL HARDWARE SAFETY LOGIC (Immediate action without waiting for network)
+  if (isFlameDetected) {
+    if (!isHazardLocked || currentHazard != "SHORT_CIRCUIT") {
+      // CUT ELECTRICITY IMMEDIATELY!
+      digitalWrite(RELAY_PIN, HIGH); // Cut relay
+      relayPowerOn = false;
+      isHazardLocked = true;
+      currentHazard = "SHORT_CIRCUIT";
+      
+      Serial.println("🚨 EMERGENCY CUTOFF: Flame/Short-Circuit Detected on Pin 18!");
+      publishStatus(); // Publish immediately
+    }
+  } 
+  else if (isGasExceeded) {
+    if (!isHazardLocked || currentHazard != "GAS_LEAK") {
+      // CUT ELECTRICITY IMMEDIATELY!
+      digitalWrite(RELAY_PIN, HIGH); // Cut relay
+      relayPowerOn = false;
+      isHazardLocked = true;
+      currentHazard = "GAS_LEAK";
+      
+      Serial.println("🔥 EMERGENCY CUTOFF: High Gas/Smoke Concentration on Pin 36!");
+      publishStatus(); // Publish immediately
+    }
+  }
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message = "";
+  for (int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+
+  Serial.print("MQTT Command Received: ");
+  Serial.println(message);
+
+  // Parse Simple Command
+  if (message.indexOf("OFF") >= 0) {
+    digitalWrite(RELAY_PIN, HIGH); // Cut electricity
+    relayPowerOn = false;
+    Serial.println("Manual Power Cutoff Executed.");
+  } 
+  else if (message.indexOf("ON") >= 0) {
+    if (!isHazardLocked) {
+      digitalWrite(RELAY_PIN, LOW); // Restore electricity
+      relayPowerOn = true;
+      Serial.println("Power Restored.");
+    } else {
+      Serial.println("Cannot restore power: Hazard Lock Active! Send RESET first.");
+    }
+  } 
+  else if (message.indexOf("RESET") >= 0) {
+    // Clear Hazard Lock
+    isHazardLocked = false;
+    currentHazard = "NONE";
+    digitalWrite(RELAY_PIN, LOW); // Restore electricity safely
+    relayPowerOn = true;
+    Serial.println("System Hazard Latch Cleared & Power Restored.");
+  }
+
+  publishStatus();
+}
+
+void setupWifi() {
+  delay(10);
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(ssid);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWiFi Connected! IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void reconnectMQTT() {
+  while (!client.connected()) {
+    Serial.print("Connecting to HiveMQ MQTT Broker...");
+    String clientId = "ESP32_SafetySystem_";
+    clientId += String(random(0xffff), HEX);
+
+    if (client.connect(clientId.c_str())) {
+      Serial.println(" Connected!");
+      client.subscribe(topic_command);
+    } else {
+      Serial.print(" Failed, rc=");
+      Serial.print(client.state());
+      Serial.println(" Retrying in 3 seconds...");
+      delay(3000);
+    }
+  }
+}
+
+void publishStatus() {
+  if (!client.connected()) return;
+
+  int gasValue = analogRead(MQ_GAS_PIN);
+  bool flameDetected = (digitalRead(FLAME_PIN) == LOW);
+
+  // Manual JSON construction to avoid external library overhead
+  String jsonPayload = "{";
+  jsonPayload += "\"relay\":\"" + String(relayPowerOn ? "ON" : "OFF") + "\",";
+  jsonPayload += "\"flame\":" + String(flameDetected ? "true" : "false") + ",";
+  jsonPayload += "\"gas\":" + String(gasValue) + ",";
+  jsonPayload += "\"hazard\":\"" + currentHazard + "\"";
+  jsonPayload += "}";
+
+  client.publish(topic_status, jsonPayload.c_str());
+}
