@@ -1,201 +1,534 @@
-#include <WiFi.h>
-#include <PubSubClient.h>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>نظام الأمان الكهربائي والوقاية من الحرائق - Smart Safety IoT</title>
+    
+    <!-- Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        brand: {
+                            50: '#eff6ff',
+                            500: '#3b82f6',
+                            600: '#2563eb',
+                            900: '#1e3a8a',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    
+    <!-- FontAwesome for Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- MQTT.js Library for HiveMQ connection -->
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
 
-// ==================== Hardware Pin Setup (Wemos D1 R32) ====================
-// Note: ESP32 Wemos D1 R32 maps standard pins directly to ESP32 GPIOs
-const int MQ_GAS_PIN   = 36;  // Pin 36 (Analog input VP / ADC1_CH0) for MQ Gas/Smoke Sensor
-const int FLAME_PIN    = 18;  // Pin 18 (Digital input) for Flame / Arc Spark Sensor
-const int RELAY_PIN    = 19;  // Pin 19 (Digital output) for Main Power Cutoff Relay
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700;900&display=swap');
+        * { font-family: 'Tajawal', sans-serif; }
+        
+        .pulse-danger {
+            animation: pulse-red 1.5s infinite;
+        }
+        @keyframes pulse-red {
+            0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+            70% { box-shadow: 0 0 0 15px rgba(239, 68, 68, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col justify-between">
 
-// ==================== WiFi & HiveMQ Config ====================
-const char* ssid          = "manar";      // Replace with your WiFi SSID
-const char* password      = "1122334455";  // Replace with your WiFi Password
+    <!-- Header Section -->
+    <header class="bg-slate-800/80 backdrop-blur border-b border-slate-700 sticky top-0 z-50">
+        <div class="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center">
+            <div class="flex items-center gap-3">
+                <div class="p-2.5 bg-red-500/10 border border-red-500/30 rounded-xl text-red-500">
+                    <i class="fa-solid fa-shield-cat text-2xl"></i>
+                </div>
+                <div>
+                    <h1 class="font-bold text-lg leading-tight text-white">نظام الأمان الذكي IoT</h1>
+                    <p class="text-xs text-slate-400">مراقبة الفصل اللحظي للكهرباء والحريق</p>
+                </div>
+            </div>
+            
+            <!-- Connection Status -->
+            <div id="connectionBadge" class="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                <span class="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
+                <span id="connectionText">جاري الاتصال بـ HiveMQ...</span>
+            </div>
+        </div>
+    </header>
 
-const char* mqtt_server   = "broker.hivemq.com";
-const int   mqtt_port     = 1883;
+    <!-- Main Container -->
+    <main class="max-w-7xl mx-auto px-4 py-6 w-full flex-grow space-y-6">
 
-// MQTT Topics
-const char* topic_status  = "home/safety/status";
-const char* topic_command = "home/safety/command";
+        <!-- Notification Banner Request -->
+        <div id="notificationBanner" class="bg-blue-900/30 border border-blue-500/40 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+                <i class="fa-solid fa-bell text-blue-400 text-2xl"></i>
+                <div>
+                    <h3 class="font-bold text-sm text-blue-200">تفعيل إشعارات الهاتف والإنذار الصوتي</h3>
+                    <p class="text-xs text-slate-300">قم بتفعيل الإشعارات ليصلك تنبيه فور حدوث ماس كهربائي أو حريق حتى لو كان التطبيق بالخلفية.</p>
+                </div>
+            </div>
+            <button onclick="requestNotificationPermission()" class="w-full sm:w-auto px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition shadow-lg shadow-blue-600/30 whitespace-nowrap">
+                تفعيل الإشعارات الآن
+            </button>
+        </div>
 
-// Thresholds & Constants
-const int   GAS_THRESHOLD = 1800; // ADC threshold (0-4095) for dangerous gas level
+        <!-- System Alarm Banner (Hidden by default) -->
+        <div id="hazardAlertBanner" class="hidden pulse-danger bg-red-600 text-white rounded-2xl p-5 border-2 border-red-400 shadow-2xl flex flex-col md:flex-row items-center justify-between gap-4">
+            <div class="flex items-center gap-4">
+                <div class="p-4 bg-white/20 rounded-2xl text-white">
+                    <i id="hazardIcon" class="fa-solid fa-triangle-exclamation text-4xl animate-bounce"></i>
+                </div>
+                <div>
+                    <h2 id="hazardTitle" class="font-black text-xl md:text-2xl">تحذير طارئ: تم فصل الكهرباء!</h2>
+                    <p id="hazardMessage" class="text-sm opacity-90 mt-1">تم اكتشاف خطر ورُصد فصل التيار الكهربائي تلقائياً لحماية المنشأة.</p>
+                </div>
+            </div>
+            <button onclick="sendResetCommand()" class="w-full md:w-auto px-6 py-3 bg-white text-red-600 hover:bg-slate-100 rounded-xl font-black text-sm transition shadow-lg border border-red-200 whitespace-nowrap">
+                <i class="fa-solid fa-rotate-right ml-1"></i> إغلاق الإنذار وإعادة التوصيل
+            </button>
+        </div>
 
-// Global Variables
-WiFiClient espClient;
-PubSubClient client(espClient);
+        <!-- Main Status Cards Grid -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
 
-bool relayPowerOn   = true;        // true = Electrical Power ON (Relay Active)
-bool isHazardLocked = false;       // System safety latch flag
-String currentHazard = "NONE";
+            <!-- Card 1: Power Status Relay (Pin 19) -->
+            <div class="bg-slate-800/60 border border-slate-700/80 rounded-2xl p-5 flex flex-col justify-between">
+                <div>
+                    <div class="flex justify-between items-center mb-4">
+                        <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">حالة التيار الرئيسي (Relay - Pin 19)</span>
+                        <div id="relayBadge" class="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                            <i class="fa-solid fa-bolt text-lg"></i>
+                        </div>
+                    </div>
+                    <div class="my-4 text-center">
+                        <div id="relayStatusText" class="text-3xl font-black text-emerald-400">الكهرباء متصلة</div>
+                        <p class="text-xs text-slate-400 mt-2">نظام الحماية في وضع الاستعداد القتالي</p>
+                    </div>
+                </div>
 
-unsigned long lastMqttReportTime = 0;
-const unsigned long REPORT_INTERVAL = 1000; // Send telemetry every 1 second
+                <div class="pt-4 border-t border-slate-700/50 flex gap-2">
+                    <button id="btnPowerCut" onclick="sendPowerCommand('OFF')" class="flex-1 py-2.5 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/40 rounded-xl font-bold text-xs transition">
+                        فصل يدوي
+                    </button>
+                    <button id="btnPowerRestore" onclick="sendPowerCommand('ON')" class="flex-1 py-2.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 border border-emerald-500/40 rounded-xl font-bold text-xs transition">
+                        توصيل التيار
+                    </button>
+                </div>
+            </div>
 
-void setupWifi();
-void reconnectMQTT();
-void callback(char* topic, byte* payload, unsigned int length);
-void checkSafetySensors();
-void publishStatus();
+            <!-- Card 2: Flame & Short Circuit Sensor (Pin 18) -->
+            <div class="bg-slate-800/60 border border-slate-700/80 rounded-2xl p-5 flex flex-col justify-between">
+                <div>
+                    <div class="flex justify-between items-center mb-4">
+                        <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">كاشف الشرارة والحريق (Pin 18)</span>
+                        <div id="flameBadge" class="p-2 rounded-xl bg-slate-700 text-slate-400">
+                            <i class="fa-solid fa-fire text-lg"></i>
+                        </div>
+                    </div>
+                    <div class="my-4 text-center">
+                        <div id="flameStatusText" class="text-3xl font-black text-slate-300">طبيعي</div>
+                        <p id="flameSubText" class="text-xs text-slate-400 mt-2">لا توجد شرارة ماس كهربائي أو لهب</p>
+                    </div>
+                </div>
 
-void setup() {
-  Serial.begin(115200);
-  delay(500);
+                <div class="pt-4 border-t border-slate-700/50 flex justify-between items-center text-xs text-slate-400">
+                    <span>زمن الاستجابة:</span>
+                    <span class="font-mono text-emerald-400 font-bold">&lt; 10ms (فوري)</span>
+                </div>
+            </div>
 
-  Serial.println("\n--- ESP32 Wemos D1 R32 IoT Safety System Initializing ---");
+            <!-- Card 3: Gas & Smoke Sensor MQ (Pin 36) -->
+            <div class="bg-slate-800/60 border border-slate-700/80 rounded-2xl p-5 flex flex-col justify-between">
+                <div>
+                    <div class="flex justify-between items-center mb-4">
+                        <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">حساس الدخان والغاز MQ (Pin 36)</span>
+                        <div id="gasBadge" class="p-2 rounded-xl bg-slate-700 text-slate-400">
+                            <i class="fa-solid fa-cloud-meatball text-lg"></i>
+                        </div>
+                    </div>
+                    <div class="my-2 text-center">
+                        <div id="gasValueText" class="text-4xl font-black text-blue-400">0</div>
+                        <span class="text-xs text-slate-400">قيمة ADC (0 - 4095)</span>
+                    </div>
 
-  // Pin Modes
-  pinMode(RELAY_PIN, OUTPUT);
-  pinMode(FLAME_PIN, INPUT_PULLUP); // Active LOW flame sensor module
-  pinMode(MQ_GAS_PIN, INPUT);
+                    <!-- Progress bar for gas level -->
+                    <div class="w-full bg-slate-700 h-3 rounded-full overflow-hidden mt-3">
+                        <div id="gasProgressBar" class="bg-blue-500 h-full w-0% transition-all duration-300"></div>
+                    </div>
+                </div>
 
-  // Initial State: Power ON (Relay CLOSED / Active)
-  // Note: Most 5V relay modules are ACTIVE LOW. 
-  // LOW = Relay ENERGIZED (Electricity ON), HIGH = Relay OPEN (Electricity CUT OFF)
-  digitalWrite(RELAY_PIN, LOW); 
+                <div class="pt-4 border-t border-slate-700/50 flex justify-between items-center text-xs text-slate-400">
+                    <span>حد الخطر الرقمي:</span>
+                    <span class="font-mono text-amber-400 font-bold">1800 ADC</span>
+                </div>
+            </div>
 
-  setupWifi();
+        </div>
 
-  client.setServer(mqtt_server, mqtt_port);
-  client.setCallback(callback);
-}
+        <!-- Settings & Simulation Panel -->
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
 
-void loop() {
-  if (!client.connected()) {
-    reconnectMQTT();
-  }
-  client.loop();
+            <!-- MQTT Settings Card -->
+            <div class="bg-slate-800/40 border border-slate-700/60 rounded-2xl p-5 space-y-3">
+                <h3 class="font-bold text-sm text-slate-200 flex items-center gap-2">
+                    <i class="fa-solid fa-network-wired text-brand-500"></i> إعدادات الربط HiveMQ
+                </h3>
+                <div class="space-y-2 text-xs">
+                    <div>
+                        <label class="text-slate-400 block mb-1">الخادم (Broker):</label>
+                        <input id="mqttBroker" type="text" value="broker.hivemq.com" readonly class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 font-mono text-slate-300">
+                    </div>
+                    <div>
+                        <label class="text-slate-400 block mb-1">موضوع التنبيهات (Topic):</label>
+                        <input id="mqttTopic" type="text" value="home/safety/status" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 font-mono text-slate-300">
+                    </div>
+                </div>
+            </div>
 
-  // 1. FAST SENSOR CHECK (Runs on every loop iteration - zero delay for immediate cutoff)
-  checkSafetySensors();
+            <!-- Log History Table -->
+            <div class="lg:col-span-2 bg-slate-800/40 border border-slate-700/60 rounded-2xl p-5 flex flex-col justify-between">
+                <div class="flex justify-between items-center mb-3">
+                    <h3 class="font-bold text-sm text-slate-200 flex items-center gap-2">
+                        <i class="fa-solid fa-list-check text-emerald-400"></i> سجل الأحداث والانذارات
+                    </h3>
+                    <button onclick="clearLogs()" class="text-xs text-slate-400 hover:text-slate-200 transition">مسح السجل</button>
+                </div>
 
-  // 2. Periodic MQTT Status Report
-  if (millis() - lastMqttReportTime > REPORT_INTERVAL) {
-    lastMqttReportTime = millis();
-    publishStatus();
-  }
-}
+                <div class="overflow-y-auto max-h-48 rounded-xl border border-slate-700/50 bg-slate-900/50">
+                    <table class="w-full text-right text-xs">
+                        <thead class="bg-slate-800 text-slate-400 sticky top-0">
+                            <tr>
+                                <th class="p-2.5">الوقت</th>
+                                <th class="p-2.5">الحدث</th>
+                                <th class="p-2.5">الريليه (Pin 19)</th>
+                                <th class="p-2.5">التفاصيل</th>
+                            </tr>
+                        </thead>
+                        <tbody id="logsTableBody" class="divide-y divide-slate-800 text-slate-300">
+                            <tr>
+                                <td colspan="4" class="p-4 text-center text-slate-500">لا توجد أحداث مسجلة بعد</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
 
-void checkSafetySensors() {
-  // Read Flame sensor (Active LOW on flame/spark detection)
-  int flameValue = digitalRead(FLAME_PIN);
-  bool isFlameDetected = (flameValue == LOW);
+        </div>
 
-  // Read MQ Gas/Smoke analog value (0 - 4095)
-  int gasValue = analogRead(MQ_GAS_PIN);
-  bool isGasExceeded = (gasValue >= GAS_THRESHOLD);
+    </main>
 
-  // CRITICAL HARDWARE SAFETY LOGIC (Immediate action without waiting for network)
-  if (isFlameDetected) {
-    if (!isHazardLocked || currentHazard != "SHORT_CIRCUIT") {
-      // CUT ELECTRICITY IMMEDIATELY!
-      digitalWrite(RELAY_PIN, HIGH); // Cut relay
-      relayPowerOn = false;
-      isHazardLocked = true;
-      currentHazard = "SHORT_CIRCUIT";
-      
-      Serial.println("🚨 EMERGENCY CUTOFF: Flame/Short-Circuit Detected on Pin 18!");
-      publishStatus(); // Publish immediately
-    }
-  } 
-  else if (isGasExceeded) {
-    if (!isHazardLocked || currentHazard != "GAS_LEAK") {
-      // CUT ELECTRICITY IMMEDIATELY!
-      digitalWrite(RELAY_PIN, HIGH); // Cut relay
-      relayPowerOn = false;
-      isHazardLocked = true;
-      currentHazard = "GAS_LEAK";
-      
-      Serial.println("🔥 EMERGENCY CUTOFF: High Gas/Smoke Concentration on Pin 36!");
-      publishStatus(); // Publish immediately
-    }
-  }
-}
+    <!-- Footer -->
+    <footer class="bg-slate-800/40 border-t border-slate-800 py-4 text-center text-xs text-slate-500">
+        نظام أمان المنزل الذكي | ESP32 Wemos D1 R32 + HiveMQ MQTT Broker
+    </footer>
 
-void callback(char* topic, byte* payload, unsigned int length) {
-  String message = "";
-  for (int i = 0; i < length; i++) {
-    message += (char)payload[i];
-  }
+    <!-- JavaScript Logic -->
+    <script>
+        // MQTT Configuration
+        const BROKER_HOST = "broker.hivemq.com";
+        const BROKER_PORT = 8884; // WebSocket Secure SSL Port
+        const TOPIC_STATUS = "home/safety/status";
+        const TOPIC_COMMAND = "home/safety/command";
+        
+        let client = null;
+        let alarmAudioContext = null;
+        let alarmOscillator = null;
+        let isAlarmRinging = false;
 
-  Serial.print("MQTT Command Received: ");
-  Serial.println(message);
+        // Initialize App on DOM Load
+        window.addEventListener('DOMContentLoaded', () => {
+            connectMQTT();
+            checkNotificationPermission();
+        });
 
-  // Parse Simple Command
-  if (message.indexOf("OFF") >= 0) {
-    digitalWrite(RELAY_PIN, HIGH); // Cut electricity
-    relayPowerOn = false;
-    Serial.println("Manual Power Cutoff Executed.");
-  } 
-  else if (message.indexOf("ON") >= 0) {
-    if (!isHazardLocked) {
-      digitalWrite(RELAY_PIN, LOW); // Restore electricity
-      relayPowerOn = true;
-      Serial.println("Power Restored.");
-    } else {
-      Serial.println("Cannot restore power: Hazard Lock Active! Send RESET first.");
-    }
-  } 
-  else if (message.indexOf("RESET") >= 0) {
-    // Clear Hazard Lock
-    isHazardLocked = false;
-    currentHazard = "NONE";
-    digitalWrite(RELAY_PIN, LOW); // Restore electricity safely
-    relayPowerOn = true;
-    Serial.println("System Hazard Latch Cleared & Power Restored.");
-  }
+        // Initialize Web Audio API Synthesizer for Alarm sound (No external mp3 reliance)
+        function playAlarmSound() {
+            if (isAlarmRinging) return;
+            try {
+                alarmAudioContext = new (window.AudioContext || window.webkitAudioContext)();
+                alarmOscillator = alarmAudioContext.createOscillator();
+                const gainNode = alarmAudioContext.createGain();
 
-  publishStatus();
-}
+                alarmOscillator.type = 'sawtooth';
+                alarmOscillator.frequency.setValueAtTime(880, alarmAudioContext.currentTime); // A5 note
 
-void setupWifi() {
-  delay(10);
-  Serial.print("Connecting to WiFi: ");
-  Serial.println(ssid);
+                // Siren effect
+                let high = true;
+                const sirenInterval = setInterval(() => {
+                    if (!isAlarmRinging) {
+                        clearInterval(sirenInterval);
+                        return;
+                    }
+                    if (alarmOscillator && alarmAudioContext) {
+                        alarmOscillator.frequency.setValueAtTime(high ? 950 : 650, alarmAudioContext.currentTime);
+                        high = !high;
+                    }
+                }, 250);
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+                alarmOscillator.connect(gainNode);
+                gainNode.connect(alarmAudioContext.destination);
+                alarmOscillator.start();
+                isAlarmRinging = true;
+            } catch (e) {
+                console.log("Audio play error:", e);
+            }
+        }
 
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
+        function stopAlarmSound() {
+            if (alarmOscillator) {
+                try {
+                    alarmOscillator.stop();
+                    alarmOscillator.disconnect();
+                } catch(e){}
+                alarmOscillator = null;
+            }
+            if (alarmAudioContext) {
+                try { alarmAudioContext.close(); } catch(e){}
+                alarmAudioContext = null;
+            }
+            isAlarmRinging = false;
+        }
 
-  Serial.println("\nWiFi Connected! IP: ");
-  Serial.println(WiFi.localIP());
-}
+        // MQTT Connection setup using WebSockets
+        function connectMQTT() {
+            const clientId = "web_safety_dash_" + Math.random().toString(16).substr(2, 8);
+            const url = `wss://${BROKER_HOST}:${BROKER_PORT}/mqtt`;
 
-void reconnectMQTT() {
-  while (!client.connected()) {
-    Serial.print("Connecting to HiveMQ MQTT Broker...");
-    String clientId = "ESP32_SafetySystem_";
-    clientId += String(random(0xffff), HEX);
+            const options = {
+                clientId: clientId,
+                clean: true,
+                connectTimeout: 4000,
+                reconnectPeriod: 2000,
+            };
 
-    if (client.connect(clientId.c_str())) {
-      Serial.println(" Connected!");
-      client.subscribe(topic_command);
-    } else {
-      Serial.print(" Failed, rc=");
-      Serial.print(client.state());
-      Serial.println(" Retrying in 3 seconds...");
-      delay(3000);
-    }
-  }
-}
+            updateConnectionStatus("connecting", "جاري الاتصال بـ HiveMQ...");
 
-void publishStatus() {
-  if (!client.connected()) return;
+            client = mqtt.connect(url, options);
 
-  int gasValue = analogRead(MQ_GAS_PIN);
-  bool flameDetected = (digitalRead(FLAME_PIN) == LOW);
+            client.on('connect', () => {
+                updateConnectionStatus("connected", "متصل بـ HiveMQ");
+                client.subscribe(TOPIC_STATUS, (err) => {
+                    if (!err) {
+                        addLogEntry("اتصال MQTT", "ناجح", "تم الإشتراك في القناة الرئيسية بنجاح.");
+                    }
+                });
+            });
 
-  // Manual JSON construction to avoid external library overhead
-  String jsonPayload = "{";
-  jsonPayload += "\"relay\":\"" + String(relayPowerOn ? "ON" : "OFF") + "\",";
-  jsonPayload += "\"flame\":" + String(flameDetected ? "true" : "false") + ",";
-  jsonPayload += "\"gas\":" + String(gasValue) + ",";
-  jsonPayload += "\"hazard\":\"" + currentHazard + "\"";
-  jsonPayload += "}";
+            client.on('message', (topic, message) => {
+                try {
+                    const data = JSON.parse(message.toString());
+                    processIncomingTelemetry(data);
+                } catch (e) {
+                    console.error("Malformed JSON payload:", e);
+                }
+            });
 
-  client.publish(topic_status, jsonPayload.c_str());
-}
+            client.on('error', (err) => {
+                updateConnectionStatus("disconnected", "خطأ في الاتصال");
+                console.error("MQTT Error:", err);
+            });
+
+            client.on('offline', () => {
+                updateConnectionStatus("disconnected", "غير متصل بالخادم");
+            });
+        }
+
+        // Processing Telemetry Payload from ESP32
+        function processIncomingTelemetry(data) {
+            // Data Structure expected from ESP32:
+            // { relay: "ON"/"OFF", flame: true/false, gas: 1200, hazard: "NONE"/"SHORT_CIRCUIT"/"GAS_LEAK" }
+
+            const { relay, flame, gas, hazard } = data;
+
+            // 1. Update Relay Status
+            const relayText = document.getElementById("relayStatusText");
+            const relayBadge = document.getElementById("relayBadge");
+            if (relay === "ON") {
+                relayText.innerText = "الكهرباء متصلة";
+                relayText.className = "text-3xl font-black text-emerald-400";
+                relayBadge.className = "p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/30";
+            } else {
+                relayText.innerText = "مفصولة (OFF)";
+                relayText.className = "text-3xl font-black text-red-500";
+                relayBadge.className = "p-2 rounded-xl bg-red-500/20 text-red-400 border border-red-500/40";
+            }
+
+            // 2. Update Flame / Short Circuit Status (Pin 18)
+            const flameText = document.getElementById("flameStatusText");
+            const flameSub = document.getElementById("flameSubText");
+            const flameBadge = document.getElementById("flameBadge");
+            if (flame) {
+                flameText.innerText = "خطر: شرارة / حريق!";
+                flameText.className = "text-3xl font-black text-red-500 animate-pulse";
+                flameSub.innerText = "تم اكتشاف ماس كهربائي أو حريق على Pin 18";
+                flameBadge.className = "p-2 rounded-xl bg-red-500/20 text-red-500 border border-red-500/40";
+            } else {
+                flameText.innerText = "طبيعي";
+                flameText.className = "text-3xl font-black text-slate-300";
+                flameSub.innerText = "لا توجد شرارة ماس كهربائي أو لهب";
+                flameBadge.className = "p-2 rounded-xl bg-slate-700 text-slate-400";
+            }
+
+            // 3. Update Gas Level MQ (Pin 36)
+            const gasValText = document.getElementById("gasValueText");
+            const gasBar = document.getElementById("gasProgressBar");
+            const gasBadge = document.getElementById("gasBadge");
+
+            gasValText.innerText = gas;
+            const percentage = Math.min(100, Math.max(0, (gas / 4095) * 100));
+            gasBar.style.width = `${percentage}%`;
+
+            if (gas > 1800) {
+                gasValText.className = "text-4xl font-black text-red-500";
+                gasBar.className = "bg-red-500 h-full transition-all duration-300";
+                gasBadge.className = "p-2 rounded-xl bg-red-500/20 text-red-500 border border-red-500/40";
+            } else if (gas > 1000) {
+                gasValText.className = "text-4xl font-black text-amber-400";
+                gasBar.className = "bg-amber-400 h-full transition-all duration-300";
+                gasBadge.className = "p-2 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/40";
+            } else {
+                gasValText.className = "text-4xl font-black text-blue-400";
+                gasBar.className = "bg-blue-500 h-full transition-all duration-300";
+                gasBadge.className = "p-2 rounded-xl bg-slate-700 text-slate-400";
+            }
+
+            // 4. Handle Hazard Alarms
+            if (hazard && hazard !== "NONE") {
+                triggerSystemAlarm(hazard);
+            } else if (hazard === "NONE" && isAlarmRinging) {
+                dismissAlarmUI();
+            }
+        }
+
+        // Trigger Emergency Alarm and Push Notifications
+        function triggerSystemAlarm(hazardType) {
+            const banner = document.getElementById("hazardAlertBanner");
+            const title = document.getElementById("hazardTitle");
+            const msg = document.getElementById("hazardMessage");
+
+            banner.classList.remove("hidden");
+            playAlarmSound();
+
+            let alertTitle = "";
+            let alertBody = "";
+
+            if (hazardType === "SHORT_CIRCUIT") {
+                title.innerText = "تحذير طارئ: ماس كهربائي / شرارة لهب!";
+                msg.innerText = "تم اكتشاف شرارة ماس كهربائي على طرف (Pin 18) وفصل التيار الكهربائي تلقائياً للسلامة!";
+                alertTitle = "🚨 انذار: ماس كهربائي بالموقع!";
+                alertBody = "تم فصل الكهرباء تلقائياً من خلال الـ ESP32 لحماية المنزل.";
+            } else if (hazardType === "GAS_LEAK") {
+                title.innerText = "تحذير طارئ: تسريب غاز / دخان مكثف!";
+                msg.innerText = "تجاوزت نسبة الغاز الحد المسموح على طرف (Pin 36). تم فصل التيار الكهربائي لمنع الانفجار!";
+                alertTitle = "🔥 انذار: تسريب غاز أو دخان حريق!";
+                alertBody = "تم فصل الكهرباء لمنع حدوث اشتعال. يرجى التهوية فوراً.";
+            }
+
+            // Send Phone Push Notification if granted
+            sendPushNotification(alertTitle, alertBody);
+            addLogEntry("⚠️ انذار أمان طارئ", "فصل التيار (OFF)", `${alertTitle} - ${alertBody}`);
+        }
+
+        function dismissAlarmUI() {
+            document.getElementById("hazardAlertBanner").classList.add("hidden");
+            stopAlarmSound();
+        }
+
+        // Send Command to ESP32 over MQTT
+        function sendPowerCommand(cmd) {
+            if (client && client.connected) {
+                client.publish(TOPIC_COMMAND, JSON.stringify({ command: cmd }));
+                addLogEntry("أمر يدوي", cmd === "ON" ? "توصيل" : "فصل", `تم إرسال أمر ${cmd} للريليه عبر HiveMQ.`);
+            }
+        }
+
+        function sendResetCommand() {
+            sendPowerCommand("RESET");
+            dismissAlarmUI();
+        }
+
+        // Helper UI functions
+        function updateConnectionStatus(type, text) {
+            const badge = document.getElementById("connectionBadge");
+            const txt = document.getElementById("connectionText");
+            txt.innerText = text;
+
+            if (type === "connected") {
+                badge.className = "flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30";
+            } else if (type === "connecting") {
+                badge.className = "flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/30";
+            } else {
+                badge.className = "flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-red-500/10 text-red-400 border border-red-500/30";
+            }
+        }
+
+        function addLogEntry(event, relayState, details) {
+            const tbody = document.getElementById("logsTableBody");
+            if (tbody.children.length === 1 && tbody.children[0].cells.length === 1) {
+                tbody.innerHTML = "";
+            }
+
+            const now = new Date().toLocaleTimeString('ar-EG');
+            const row = document.createElement("tr");
+            row.className = "hover:bg-slate-800/80 transition";
+            row.innerHTML = `
+                <td class="p-2.5 font-mono text-slate-400">${now}</td>
+                <td class="p-2.5 font-bold text-white">${event}</td>
+                <td class="p-2.5 font-bold ${relayState.includes("فصل") || relayState === "OFF" ? "text-red-400" : "text-emerald-400"}">${relayState}</td>
+                <td class="p-2.5 text-slate-300">${details}</td>
+            `;
+            tbody.insertBefore(row, tbody.firstChild);
+        }
+
+        function clearLogs() {
+            document.getElementById("logsTableBody").innerHTML = `
+                <tr><td colspan="4" class="p-4 text-center text-slate-500">لا توجد أحداث مسجلة بعد</td></tr>
+            `;
+        }
+
+        // Web Browser Push Notification setup
+        function checkNotificationPermission() {
+            if ("Notification" in window && Notification.permission === "granted") {
+                document.getElementById("notificationBanner").classList.add("hidden");
+            }
+        }
+
+        function requestNotificationPermission() {
+            if ("Notification" in window) {
+                Notification.requestPermission().then((permission) => {
+                    if (permission === "granted") {
+                        document.getElementById("notificationBanner").classList.add("hidden");
+                        new Notification("نظام الأمان IoT", {
+                            body: "تم تفعيل الإشعارات بنجاح! ستصلك التنبيهات هنا.",
+                            icon: "https://cdn-icons-png.flaticon.com/512/1160/1160358.png"
+                        });
+                    }
+                });
+            }
+        }
+
+        function sendPushNotification(title, body) {
+            if ("Notification" in window && Notification.permission === "granted") {
+                new Notification(title, {
+                    body: body,
+                    icon: "https://cdn-icons-png.flaticon.com/512/595/595067.png",
+                    requireInteraction: true
+                });
+            }
+        }
+    </script>
+</body>
+</html>
